@@ -1,101 +1,131 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import folium
+"""Sentinel Dispatch — Streamlit app.
+
+Run:  streamlit run app.py
+"""
+
 import os
+
+import folium
+import numpy as np
 import shap
+import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_folium import st_folium
-from langchain_groq import ChatGroq
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 
-# --- 1. SETTINGS & STYLING ---
-st.set_page_config(page_title="Sentinel Dispatch AI", layout="wide")
+from model import STATIONS, ZONES, nearest_station, train
 
-# --- 2. HELPER FUNCTIONS (Defined before they are called) ---
-@st.cache_data
-def load_assets():
-    """Returns the list of emergency stations for the map"""
-    return [
-        {"name": "Station 10 (Downtown)", "loc": [47.6011, -122.3285]},
-        {"name": "Station 18 (Ballard)", "loc": [47.6683, -122.3772]},
-        {"name": "Station 22 (Capitol Hill)", "loc": [47.6429, -122.3209]},
-        {"name": "Station 28 (Rainier)", "loc": [47.5487, -122.2765]}
-    ]
+st.set_page_config(page_title="Sentinel Dispatch", layout="wide")
 
-def st_shap(plot, height=None):
-    """Renders SHAP interactive plots in Streamlit"""
-    shap_html = f"<head>{shap.getjs()}</head><body>{plot.html()}</body>"
-    components.html(shap_html, height=height)
+FEATURE_LABELS = {
+    "Priority": "Priority",
+    "Weather_Index": "Weather",
+    "Incident_Type": "Incident type",
+    "Unit_Type": "Unit type",
+    "Hour_of_Day": "Hour of day",
+}
 
-def get_prediction_and_shap(z, p, i, w):
-    """Simulated DNN logic for the demo"""
-    base_time = 90
-    p_mod = -30 if p == 1 else 10
-    w_mod = 25 if w in ["Storm", "Snow"] else 0
-    final_pred = base_time + p_mod + w_mod
-    # Mock SHAP values [Priority, Weather, Zone, Type]
-    return final_pred, np.array([p_mod, w_mod, 5, 2])
 
-# --- 3. SIDEBAR CONFIGURATION ---
-st.sidebar.header("🚨 Incident Parameters")
-zip_code = st.sidebar.selectbox("Zone (Zip)", ["98101", "98107", "98102", "98118"])
-priority = st.sidebar.select_slider("Priority", options=[3, 2, 1])
-incident = st.sidebar.selectbox("Type", ["Medical", "Fire", "Traffic", "Structure"])
-weather = st.sidebar.selectbox("Weather", ["Clear", "Rain", "Storm", "Snow"])
+@st.cache_resource
+def load_model():
+    return train(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sentinel_dispatch_data.csv"))
 
-# --- 4. LAYOUT: MAP & AGENT ---
-st.title("Sentinel Dispatch: Autonomous Logistics & XAI")
+
+def st_shap(plot, height=160):
+    components.html(f"<head>{shap.getjs()}</head><body>{plot.html()}</body>", height=height)
+
+
+def get_groq_key():
+    try:
+        key = st.secrets.get("GROQ_API_KEY")
+    except Exception:  # no secrets.toml locally
+        key = None
+    return key or os.environ.get("GROQ_API_KEY")
+
+
+tm = load_model()
+
+# --- Sidebar: incident parameters (values match the training data) ---
+st.sidebar.header("Incident parameters")
+zone = st.sidebar.selectbox("Zone", list(ZONES))
+incident = st.sidebar.selectbox("Incident type", tm.categories["Incident_Type"])
+unit = st.sidebar.selectbox("Unit type", tm.categories["Unit_Type"])
+priority = st.sidebar.select_slider("Priority (1 = most urgent)", options=[3, 2, 1], value=1)
+weather = st.sidebar.selectbox("Weather", tm.categories["Weather_Index"])
+hour = st.sidebar.slider("Hour of day", 0, 23, 17)
+
+features = {"Incident_Type": incident, "Unit_Type": unit, "Priority": priority, "Weather_Index": weather, "Hour_of_Day": hour}
+pred = tm.predict(features)
+base, contributions = tm.explain(features)
+station, distance_km = nearest_station(ZONES[zone])
+
+st.title("Sentinel Dispatch: turnout prediction with explanations")
+st.caption(
+    "Turnout time is the interval between a unit being dispatched and the unit starting to move. "
+    "The model is trained on a synthetic dataset of 5,000 incidents (see the notebook)."
+)
+
 col1, col2 = st.columns([1.5, 1])
 
 with col1:
-    st.subheader("Geospatial Operational View")
-    # Initialize Map centered on Seattle
-    m = folium.Map(location=[47.6062, -122.3321], zoom_start=11, tiles="cartodbpositron")
-    
-    # Dynamically plot all stations from the helper function
-    all_stations = load_assets() 
-    for s in all_stations:
-        folium.Marker(
-            location=s['loc'], 
-            popup=s['name'], 
-            icon=folium.Icon(color='red', icon='fire')
-        ).add_to(m)
-        
+    st.subheader("Operational view")
+    m = folium.Map(location=[47.6062, -122.3321], zoom_start=11, tiles="OpenStreetMap")
+    for s in STATIONS:
+        folium.Marker(s["loc"], popup=s["name"], icon=folium.Icon(color="red", icon="fire")).add_to(m)
+    folium.Marker(ZONES[zone], popup=f"Incident: {zone}", icon=folium.Icon(color="blue", icon="info-sign")).add_to(m)
+    folium.PolyLine([ZONES[zone], station["loc"]], color="#1f77b4", dash_array="6").add_to(m)
     st_folium(m, width="100%", height=450)
 
 with col2:
-    st.subheader("Sentinel AI Advisory")
-    if st.button("Run Dispatch Analytics"):
-        pred, shap_vals = get_prediction_and_shap(zip_code, priority, incident, weather)
-        
-        # Groq Agent Logic
-        api_key = st.secrets.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY")
-        if api_key:
-            try:
-                llm = ChatGroq(model_name="llama-3.1-8b-instant", groq_api_key=api_key)
-                prompt = ChatPromptTemplate.from_template("Explain a {pred}s turnout for a {i} call in {w} weather. Be brief.")
-                chain = prompt | llm | StrOutputParser()
-                st.info(chain.invoke({"pred": pred, "i": incident, "w": weather}))
-            except Exception as e:
-                st.warning("Agent is currently offline. Viewing core metrics only.")
-        
-        # Metric display with consistency check for 'priority'
-        st.metric("Predicted Turnout", f"{pred} Seconds", delta="-4.2s" if priority == 1 else "Delay Expected")
-
-# --- 5. EXPLAINABLE AI (XAI) SECTION ---
-st.divider()
-st.subheader("Decision Transparency (SHAP Explainer)")
-st.write("This section visualizes the 'Why' behind the prediction using Shapley values.")
-
-if st.checkbox("Show Model Logic"):
-    expected_value = 85
-    # Render interactive Force Plot
-    p_plot = shap.force_plot(
-        expected_value, 
-        np.array([-20, 15, 5, -2]), 
-        feature_names=["Priority", "Weather", "Zone", "Type"],
-        matplotlib=False
+    st.subheader("Prediction")
+    st.metric("Predicted turnout", f"{pred:.0f} s", delta=f"{pred - base:+.0f} s vs. average", delta_color="inverse")
+    st.write(f"Nearest station: **{station['name']}**, {distance_km:.1f} km away (straight-line).")
+    st.caption(
+        f"Model: gradient-boosted trees. Held-out MAE **{tm.mae:.1f} s** "
+        f"(a predict-the-average baseline scores {tm.baseline_mae:.1f} s)."
     )
-    st_shap(p_plot, height=150)
+
+    top = sorted(contributions.items(), key=lambda kv: abs(kv[1]), reverse=True)
+    st.markdown("**What drove this prediction**")
+    for name, value in top:
+        st.write(f"- {FEATURE_LABELS[name]}: {value:+.1f} s")
+
+    api_key = get_groq_key()
+    if st.button("Generate dispatcher advisory", disabled=not api_key, help=None if api_key else "Set GROQ_API_KEY to enable"):
+        from langchain_core.output_parsers import StrOutputParser
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_groq import ChatGroq
+
+        drivers = "; ".join(f"{FEATURE_LABELS[n]} {v:+.0f}s" for n, v in top[:3])
+        prompt = ChatPromptTemplate.from_template(
+            "You are assisting a fire dispatcher. A {priority_label} {incident} call needs a {unit}. "
+            "Weather: {weather}. Hour: {hour}:00. Predicted turnout: {pred:.0f}s (average {base:.0f}s). "
+            "Main drivers from the model's SHAP explanation: {drivers}. Nearest station: {station}, {dist:.1f} km. "
+            "In 3 short bullet points, explain the prediction and suggest one practical action. "
+            "Do not invent facts beyond these numbers."
+        )
+        chain = prompt | ChatGroq(model_name="llama-3.1-8b-instant", groq_api_key=api_key, temperature=0) | StrOutputParser()
+        try:
+            with st.spinner("Drafting advisory..."):
+                st.info(chain.invoke({
+                    "priority_label": f"priority-{priority}", "incident": incident, "unit": unit, "weather": weather,
+                    "hour": hour, "pred": pred, "base": base, "drivers": drivers,
+                    "station": station["name"], "dist": distance_km,
+                }))
+        except Exception as exc:  # network / quota errors shouldn't break the dashboard
+            st.warning(f"Advisory unavailable right now ({type(exc).__name__}). The prediction above is unaffected.")
+
+st.divider()
+st.subheader("Decision transparency (SHAP)")
+st.write(
+    "Red features push the predicted turnout time up from the average; blue features pull it down. "
+    "These are exact Shapley values for this prediction, grouped back into the inputs you chose above."
+)
+names = list(contributions)
+plot = shap.force_plot(
+    base,
+    np.array([contributions[n] for n in names]),
+    features=np.array([str(features[n]) for n in names]),
+    feature_names=[FEATURE_LABELS[n] for n in names],
+    matplotlib=False,
+)
+st_shap(plot)

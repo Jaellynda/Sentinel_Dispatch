@@ -1,8 +1,11 @@
 streamlit
 streamlit-folium
 folium
-langchain-groq
-shap
 pandas
 numpy
+scikit-learn
+shap
 matplotlib
+langchain-core
+langchain-groq
+pytest
