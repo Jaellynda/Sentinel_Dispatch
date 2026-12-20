@@ -73,6 +73,7 @@ pytest -q
 - Train on real, open dispatch data and compare against the synthetic baseline
 - Model travel time separately and add it to turnout for a total response estimate
 - FastAPI endpoint for integration with CAD systems
+- Study and research ERS (if any( in Uganda and Africa at large
 
 ## Tech stack
 
